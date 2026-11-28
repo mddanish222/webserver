@@ -41,7 +41,10 @@ async function renderPassbook(req, res) {
     try {
         const { customersCollection, usersCollection, ledgersCollection } = getCollections();
         const customerId = req.params.customerId;
-        const customer = await customersCollection.findOne({ id: customerId });
+        const customer = await customersCollection.findOne({
+            id: customerId,
+            isDeleted: { $ne: true }
+        });
 
         if (!customer) {
             return res.status(404).send(renderNotFoundHtml());
@@ -90,7 +93,10 @@ async function renderPassbook(req, res) {
 
         // Fetch ledgers chronologically to compute exact running balance per transaction
         const ledgers = await ledgersCollection
-            .find({ customerId: customerId })
+            .find({
+                customerId: customerId,
+                isDeleted: { $ne: true }
+            })
             .sort({ timestamp: 1 })
             .toArray();
 

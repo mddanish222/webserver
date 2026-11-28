@@ -45,7 +45,8 @@ async function getTransactions(req, res, next) {
                 { userEmail: { $in: tenantIds } },
                 { emailOrPhone: { $in: tenantIds } },
                 { userId: { $in: tenantIds } }
-            ]
+            ],
+            isDeleted: { $ne: true }
         };
 
         const transactions = await transactionsCollection.find(query).toArray();

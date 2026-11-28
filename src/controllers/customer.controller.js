@@ -42,7 +42,8 @@ async function getCustomers(req, res, next) {
                 { userEmail: { $in: tenantIds } },
                 { emailOrPhone: { $in: tenantIds } },
                 { userId: { $in: tenantIds } }
-            ]
+            ],
+            isDeleted: { $ne: true }
         };
 
         const customers = await customersCollection.find(query).toArray();
@@ -135,7 +136,8 @@ async function getCustomerLedgers(req, res, next) {
                 { userEmail: { $in: tenantIds } },
                 { emailOrPhone: { $in: tenantIds } },
                 { userId: { $in: tenantIds } }
-            ]
+            ],
+            isDeleted: { $ne: true }
         };
 
         const ledgers = await ledgersCollection.find(query).toArray();
@@ -179,7 +181,8 @@ async function getSuppliers(req, res, next) {
                 { userEmail: { $in: tenantIds } },
                 { emailOrPhone: { $in: tenantIds } },
                 { userId: { $in: tenantIds } }
-            ]
+            ],
+            isDeleted: { $ne: true }
         };
 
         const suppliers = await suppliersCollection.find(query).toArray();
@@ -260,7 +263,8 @@ async function getSupplierLedgers(req, res, next) {
                 { userEmail: { $in: tenantIds } },
                 { emailOrPhone: { $in: tenantIds } },
                 { userId: { $in: tenantIds } }
-            ]
+            ],
+            isDeleted: { $ne: true }
         };
 
         const ledgers = await supplierLedgersCollection.find(query).toArray();
@@ -303,11 +307,69 @@ async function getStockSales(req, res, next) {
                 { userEmail: { $in: tenantIds } },
                 { emailOrPhone: { $in: tenantIds } },
                 { userId: { $in: tenantIds } }
-            ]
+            ],
+            isDeleted: { $ne: true }
         };
 
         const sales = await stockSalesCollection.find(query).toArray();
         res.json({ success: true, stockSales: sales });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function softDeleteTenantEntry(collection, entryId, req, res, label) {
+    if (req.user && req.user.role === 'STAFF' && !(req.user.permissions && req.user.permissions.canDeleteTransactions)) {
+        return res.status(403).json({
+            success: false,
+            message: `Permission denied. Staff accounts require delete permission to remove ${label}.`
+        });
+    }
+
+    const tenantIds = getTenantIdentifiers(req);
+    const result = await collection.updateOne(
+        {
+            id: entryId,
+            $or: [
+                { ownerId: { $in: tenantIds } },
+                { userEmail: { $in: tenantIds } },
+                { emailOrPhone: { $in: tenantIds } },
+                { userId: { $in: tenantIds } }
+            ]
+        },
+        {
+            $set: { isDeleted: true, updatedAt: Date.now() }
+        }
+    );
+
+    if (result.matchedCount === 0) {
+        return res.status(404).json({ success: false, message: `${label} not found or permission denied.` });
+    }
+    return res.json({ success: true });
+}
+
+async function deleteCustomerLedger(req, res, next) {
+    try {
+        const { ledgersCollection } = getCollections();
+        return await softDeleteTenantEntry(ledgersCollection, req.params.id, req, res, "customer ledger entry");
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function deleteSupplierLedger(req, res, next) {
+    try {
+        const { supplierLedgersCollection } = getCollections();
+        return await softDeleteTenantEntry(supplierLedgersCollection, req.params.id, req, res, "supplier ledger entry");
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function deleteStockSale(req, res, next) {
+    try {
+        const { stockSalesCollection } = getCollections();
+        return await softDeleteTenantEntry(stockSalesCollection, req.params.id, req, res, "stock sale entry");
     } catch (err) {
         next(err);
     }
@@ -319,11 +381,14 @@ module.exports = {
     deleteCustomer,
     saveCustomerLedger,
     getCustomerLedgers,
+    deleteCustomerLedger,
     saveSupplier,
     getSuppliers,
     deleteSupplier,
     saveSupplierLedger,
     getSupplierLedgers,
+    deleteSupplierLedger,
     saveStockSale,
-    getStockSales
+    getStockSales,
+    deleteStockSale
 };
