@@ -7,6 +7,7 @@ const errorHandler = require('./src/middleware/errorHandler');
 
 const apiRouter = require('./src/routes/index');
 const publicRouter = require('./src/routes/public.routes');
+const { startExchangeRateScheduler } = require('./src/services/exchangeRate.service');
 
 const app = express();
 
@@ -26,6 +27,7 @@ app.use(errorHandler);
 async function startServer() {
     try {
         await connectDB();
+        startExchangeRateScheduler();
         const server = app.listen(PORT, '0.0.0.0', () => {
             console.log(`🚀 Finance Backend Server running on http://0.0.0.0:${PORT}`);
         });

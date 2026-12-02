@@ -12,6 +12,7 @@ const reminderRoutes = require('./reminder.routes');
 const employeeRoutes = require('./employee.routes');
 const syncRoutes = require('./sync.routes');
 const invoiceRoutes = require('./invoice.routes');
+const exchangeRateRoutes = require('./exchangeRate.routes');
 
 // Apply baseline API rate limiting across all incoming endpoints
 router.use(apiLimiter);
@@ -20,6 +21,9 @@ router.use(apiLimiter);
 router.get('/health', (req, res) => {
     res.json({ success: true, message: "Server is running securely", timestamp: Date.now() });
 });
+
+// Neutral Exchange Rates Endpoint (Public under baseline rate limiter for logged-in & guest Cash Counter)
+router.use('/exchange-rates', exchangeRateRoutes);
 
 // Authentication & Profile Routes
 router.use('/', authRoutes); // /register and /login are public; /staff and /profile are protected inside

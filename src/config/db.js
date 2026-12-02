@@ -83,6 +83,7 @@ async function connectDB() {
         collections.supplierLedgersCollection = db.collection("supplier_ledgers");
         collections.stockSalesCollection = db.collection("stock_sales");
         collections.countersCollection = db.collection("counters");
+        collections.exchangeRatesCollection = db.collection("exchange_rates");
 
         console.log("⚡ Connected successfully to MongoDB Atlas Cloud Cluster!");
         console.log("📁 Database 'FinanceDB' active with full collections schema.");
