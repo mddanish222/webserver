@@ -10,6 +10,7 @@ const publicRouter = require('./src/routes/public.routes');
 const { startExchangeRateScheduler } = require('./src/services/exchangeRate.service');
 
 const app = express();
+app.set('trust proxy', 1);
 
 // Global Middleware
 app.use(cors());

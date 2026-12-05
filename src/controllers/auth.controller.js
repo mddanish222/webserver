@@ -22,6 +22,112 @@ function generateToken(user) {
     return jwt.sign(payload, JWT_SECRET);
 }
 
+function normalizeRegistrationIdentifier(raw) {
+    const clean = String(raw || '').trim();
+    if (!clean) return '';
+    if (clean.includes('@')) {
+        return clean.toLowerCase();
+    }
+    const stripped = clean.replace(/[\s()-]/g, '');
+    return stripped || clean;
+}
+
+function buildUserLookupQuery(rawInput) {
+    const cleanInput = String(rawInput || '').trim();
+    const lowerInput = cleanInput.toLowerCase();
+    const ciRegex = new RegExp(`^${escapeRegex(cleanInput)}$`, 'i');
+    const orConditions = [
+        { username: lowerInput },
+        { username: ciRegex },
+        { emailOrPhone: cleanInput },
+        { emailOrPhone: lowerInput },
+        { emailOrPhone: ciRegex },
+        { id: cleanInput }
+    ];
+
+    if (!cleanInput.includes('@')) {
+        const digitsOnly = cleanInput.replace(/\D/g, '');
+        if (digitsOnly.length >= 7) {
+            orConditions.push({ emailOrPhone: digitsOnly });
+            orConditions.push({ emailOrPhone: `+${digitsOnly}` });
+            if (digitsOnly.length === 11 && digitsOnly.startsWith('0')) {
+                orConditions.push({ emailOrPhone: digitsOnly.slice(1) });
+            }
+            if (digitsOnly.length === 10) {
+                orConditions.push({ emailOrPhone: `+91${digitsOnly}` });
+                orConditions.push({ emailOrPhone: `91${digitsOnly}` });
+            } else if (digitsOnly.length === 12 && digitsOnly.startsWith('91')) {
+                orConditions.push({ emailOrPhone: digitsOnly.slice(2) });
+            }
+        }
+    }
+
+    return { $or: orConditions };
+}
+
+function buildAuthUserPayload(userDoc, token) {
+    return {
+        id: userDoc.id,
+        emailOrPhone: userDoc.emailOrPhone,
+        username: userDoc.username || userDoc.emailOrPhone || "",
+        name: userDoc.name || "",
+        businessName: userDoc.businessName || "",
+        address: userDoc.address || "",
+        currencyCode: userDoc.currencyCode || "INR",
+        upiId: userDoc.upiId || "",
+        gstin: userDoc.gstin || "",
+        bankName: userDoc.bankName || "",
+        bankAccountNumber: userDoc.bankAccountNumber || "",
+        bankIfsc: userDoc.bankIfsc || "",
+        bankBranch: userDoc.bankBranch || "",
+        showStaffAuditBadge: userDoc.showStaffAuditBadge !== undefined ? userDoc.showStaffAuditBadge : true,
+        businessPhone: userDoc.businessPhone || "",
+        businessEmail: userDoc.businessEmail || "",
+        businessTagline: userDoc.businessTagline || "",
+        defaultBusinessTypeId: userDoc.defaultBusinessTypeId || "general",
+        taxLabel: userDoc.taxLabel || "",
+        sellerState: userDoc.sellerState || "",
+        role: userDoc.role || "OWNER",
+        staffRoleTitle: userDoc.staffRoleTitle || (userDoc.role === "STAFF" ? "Cashier" : "Owner"),
+        ownerId: userDoc.ownerId || userDoc.id,
+        ownerEmail: userDoc.ownerEmail || userDoc.emailOrPhone,
+        permissions: userDoc.permissions || null,
+        isProfileComplete: userDoc.isProfileComplete || false,
+        token: token
+    };
+}
+
+async function verifyStoredPassword(usersCollection, found, password) {
+    const storedHash = found.passwordHash || "";
+    if (!storedHash) {
+        return { matched: false, missingHash: true };
+    }
+
+    let isMatch = false;
+    const candidate = String(password || "");
+    const trimmedCandidate = candidate.trim();
+
+    if (storedHash.startsWith('$2a$') || storedHash.startsWith('$2b$') || storedHash.startsWith('$2y$')) {
+        isMatch = await bcrypt.compare(candidate, storedHash);
+        if (!isMatch && found.role === 'STAFF' && trimmedCandidate !== candidate) {
+            isMatch = await bcrypt.compare(trimmedCandidate, storedHash);
+        }
+    } else if (storedHash === candidate || (found.role === 'STAFF' && storedHash === trimmedCandidate)) {
+        isMatch = true;
+        // Auto-upgrade legacy plain-text password to bcrypt hash in the database
+        try {
+            const salt = await bcrypt.genSalt(10);
+            const upgradedHash = await bcrypt.hash(storedHash, salt);
+            await usersCollection.updateOne({ _id: found._id }, { $set: { passwordHash: upgradedHash } });
+            console.log(`🔒 Auto-upgraded user ${found.emailOrPhone} password to secure bcrypt hash`);
+        } catch (migrateErr) {
+            console.error("Notice password migration:", migrateErr.message);
+        }
+    }
+
+    return { matched: isMatch, missingHash: false };
+}
+
 async function register(req, res, next) {
     try {
         const { usersCollection } = getCollections();
@@ -30,27 +136,55 @@ async function register(req, res, next) {
             return res.status(400).json({ success: false, message: "Email/Phone and password required" });
         }
 
-        const cleanEmail = emailOrPhone.trim();
-        const existing = await usersCollection.findOne({ emailOrPhone: cleanEmail });
+        const cleanEmail = normalizeRegistrationIdentifier(emailOrPhone);
+        if (!cleanEmail) {
+            return res.status(400).json({ success: false, message: "Valid Email or Mobile Number required" });
+        }
+
+        const existing = await usersCollection.findOne(buildUserLookupQuery(cleanEmail));
         if (existing) {
-            // If already registered, return with token
+            // Heal orphaned account created without passwordHash
+            if (!existing.passwordHash) {
+                const salt = await bcrypt.genSalt(10);
+                const hashedPassword = await bcrypt.hash(password, salt);
+                const healedId = existing.id || ("usr_" + Date.now());
+                await usersCollection.updateOne(
+                    { _id: existing._id },
+                    {
+                        $set: {
+                            id: healedId,
+                            ownerId: existing.ownerId || healedId,
+                            emailOrPhone: existing.emailOrPhone || cleanEmail,
+                            passwordHash: hashedPassword,
+                            role: existing.role || "OWNER"
+                        }
+                    }
+                );
+                const healedUser = await usersCollection.findOne({ _id: existing._id });
+                const token = generateToken(healedUser);
+                return res.json({
+                    success: true,
+                    message: "Account activated successfully.",
+                    user: buildAuthUserPayload(healedUser, token),
+                    token
+                });
+            }
+
+            // Require password match if account already exists
+            const check = await verifyStoredPassword(usersCollection, existing, password);
+            if (!check.matched) {
+                return res.status(409).json({
+                    success: false,
+                    code: "ACCOUNT_EXISTS",
+                    message: "An account with this email or mobile already exists. Please sign in with your password."
+                });
+            }
+
             const token = generateToken(existing);
             return res.json({
                 success: true,
                 message: "User already exists. Logged in successfully.",
-                user: {
-                    id: existing.id,
-                    emailOrPhone: existing.emailOrPhone,
-                    name: existing.name || '',
-                    businessName: existing.businessName || '',
-                    address: existing.address || '',
-                    currencyCode: existing.currencyCode || 'INR',
-                    upiId: existing.upiId || '',
-                    role: existing.role || 'OWNER',
-                    ownerId: existing.ownerId || existing.id,
-                    isProfileComplete: existing.isProfileComplete || false,
-                    token: token
-                },
+                user: buildAuthUserPayload(existing, token),
                 token
             });
         }
@@ -58,9 +192,10 @@ async function register(req, res, next) {
         // Hash password with bcrypt (10 rounds)
         const salt = await bcrypt.genSalt(10);
         const hashedPassword = await bcrypt.hash(password, salt);
+        const newUserId = "usr_" + Date.now();
 
         const newUser = {
-            id: "usr_" + Date.now(),
+            id: newUserId,
             emailOrPhone: cleanEmail,
             passwordHash: hashedPassword,
             name: name || "",
@@ -68,7 +203,7 @@ async function register(req, res, next) {
             address: "",
             currencyCode: "INR",
             role: "OWNER",
-            ownerId: "usr_" + Date.now(),
+            ownerId: newUserId,
             isProfileComplete: false,
             createdAt: Date.now()
         };
@@ -79,19 +214,7 @@ async function register(req, res, next) {
         const token = generateToken(newUser);
         res.json({
             success: true,
-            user: {
-                id: newUser.id,
-                emailOrPhone: newUser.emailOrPhone,
-                name: newUser.name,
-                businessName: newUser.businessName,
-                address: newUser.address,
-                currencyCode: newUser.currencyCode,
-                upiId: "",
-                role: newUser.role,
-                ownerId: newUser.ownerId,
-                isProfileComplete: newUser.isProfileComplete,
-                token: token
-            },
+            user: buildAuthUserPayload(newUser, token),
             token
         });
     } catch (err) {
@@ -107,47 +230,35 @@ async function login(req, res, next) {
             return res.status(400).json({ success: false, message: "Credentials missing" });
         }
 
-        const cleanInput = emailOrPhone.trim();
-        const lowerInput = cleanInput.toLowerCase();
-        const found = await usersCollection.findOne({
-            $or: [
-                { username: lowerInput },
-                { emailOrPhone: cleanInput },
-                { emailOrPhone: lowerInput },
-                { id: cleanInput }
-            ]
-        });
+        const cleanInput = String(emailOrPhone).trim();
+        const found = await usersCollection.findOne(buildUserLookupQuery(cleanInput));
 
         if (!found) {
             console.log(`❌ MongoDB Atlas: User not found -> ${cleanInput}`);
-            return res.status(401).json({ success: false, message: "User not found or invalid credentials" });
+            return res.status(401).json({
+                success: false,
+                code: "USER_NOT_FOUND",
+                message: "Account not found. Please check your email/mobile or Sign Up."
+            });
         }
 
-        // Verify password using bcrypt or legacy plain-text fallback
-        let isMatch = false;
-        const storedHash = found.passwordHash || "";
-
-        if (storedHash.startsWith('$2a$') || storedHash.startsWith('$2b$') || storedHash.startsWith('$2y$')) {
-            isMatch = await bcrypt.compare(password, storedHash);
-        } else {
-            // Legacy plain-text fallback
-            if (storedHash === password) {
-                isMatch = true;
-                // Auto-upgrade legacy password to bcrypt hash in the database
-                try {
-                    const salt = await bcrypt.genSalt(10);
-                    const upgradedHash = await bcrypt.hash(password, salt);
-                    await usersCollection.updateOne({ _id: found._id }, { $set: { passwordHash: upgradedHash } });
-                    console.log(`🔒 Auto-upgraded user ${found.emailOrPhone} password to secure bcrypt hash`);
-                } catch (migrateErr) {
-                    console.error("Notice password migration:", migrateErr.message);
-                }
-            }
+        const check = await verifyStoredPassword(usersCollection, found, password);
+        if (check.missingHash) {
+            console.log(`⚠️ MongoDB Atlas: Account missing passwordHash -> ${cleanInput}`);
+            return res.status(401).json({
+                success: false,
+                code: "PASSWORD_NOT_SET",
+                message: "No password is set for this account. Please switch to Sign Up to set your password."
+            });
         }
 
-        if (!isMatch) {
+        if (!check.matched) {
             console.log(`❌ MongoDB Atlas: Password mismatch for -> ${cleanInput}`);
-            return res.status(401).json({ success: false, message: "Invalid password" });
+            return res.status(401).json({
+                success: false,
+                code: "INVALID_PASSWORD",
+                message: "Incorrect password or PIN. Please try again."
+            });
         }
 
         console.log(`✅ MongoDB Atlas: Login verified -> ${found.emailOrPhone} (Role: ${found.role || 'OWNER'})`);
@@ -179,29 +290,7 @@ async function login(req, res, next) {
 
         res.json({
             success: true,
-            user: {
-                id: found.id,
-                emailOrPhone: found.emailOrPhone,
-                username: found.username || found.emailOrPhone || "",
-                name: found.name || "",
-                businessName: found.businessName || "",
-                address: found.address || "",
-                currencyCode: found.currencyCode || "INR",
-                upiId: found.upiId || "",
-                gstin: found.gstin || "",
-                bankName: found.bankName || "",
-                bankAccountNumber: found.bankAccountNumber || "",
-                bankIfsc: found.bankIfsc || "",
-                bankBranch: found.bankBranch || "",
-                showStaffAuditBadge: found.showStaffAuditBadge !== undefined ? found.showStaffAuditBadge : true,
-                role: found.role || "OWNER",
-                staffRoleTitle: found.staffRoleTitle || (found.role === "STAFF" ? "Cashier" : "Owner"),
-                ownerId: found.ownerId || found.id,
-                ownerEmail: found.ownerEmail || found.emailOrPhone,
-                permissions: found.permissions || null,
-                isProfileComplete: found.isProfileComplete || false,
-                token: token
-            },
+            user: buildAuthUserPayload(found, token),
             token
         });
     } catch (err) {
@@ -224,12 +313,28 @@ async function updateProfile(req, res, next) {
             bankAccountNumber,
             bankIfsc,
             bankBranch,
-            showStaffAuditBadge
+            showStaffAuditBadge,
+            businessPhone,
+            businessEmail,
+            businessTagline,
+            defaultBusinessTypeId,
+            taxLabel,
+            sellerState
         } = req.body;
         const targetEmail = (emailOrPhone || (req.user && req.user.emailOrPhone) || "").trim();
+        const authUserId = req.user && (req.user.userId || req.user.id);
 
-        if (!targetEmail) {
+        if (!targetEmail && !authUserId) {
             return res.status(400).json({ success: false, message: "Email required for profile update" });
+        }
+
+        const userLookup = authUserId
+            ? { $or: [{ id: authUserId }, ...(targetEmail ? [buildUserLookupQuery(targetEmail)] : [])] }
+            : buildUserLookupQuery(targetEmail);
+
+        const existingUser = await usersCollection.findOne(userLookup);
+        if (!existingUser) {
+            return res.status(404).json({ success: false, message: "User account not found. Please sign in again." });
         }
 
         const updateFields = {
@@ -246,15 +351,20 @@ async function updateProfile(req, res, next) {
         if (bankIfsc !== undefined) updateFields.bankIfsc = bankIfsc.trim();
         if (bankBranch !== undefined) updateFields.bankBranch = bankBranch.trim();
         if (showStaffAuditBadge !== undefined) updateFields.showStaffAuditBadge = Boolean(showStaffAuditBadge);
+        if (businessPhone !== undefined) updateFields.businessPhone = String(businessPhone).trim();
+        if (businessEmail !== undefined) updateFields.businessEmail = String(businessEmail).trim();
+        if (businessTagline !== undefined) updateFields.businessTagline = String(businessTagline).trim();
+        if (defaultBusinessTypeId !== undefined) updateFields.defaultBusinessTypeId = String(defaultBusinessTypeId).trim();
+        if (taxLabel !== undefined) updateFields.taxLabel = String(taxLabel).trim();
+        if (sellerState !== undefined) updateFields.sellerState = String(sellerState).trim();
 
         await usersCollection.updateOne(
-            { emailOrPhone: targetEmail },
-            { $set: updateFields },
-            { upsert: true }
+            { _id: existingUser._id },
+            { $set: updateFields }
         );
 
-        const updatedUser = await usersCollection.findOne({ emailOrPhone: targetEmail });
-        console.log(`✅ MongoDB Atlas: Profile updated for ${name} (${targetEmail})`);
+        const updatedUser = await usersCollection.findOne({ _id: existingUser._id });
+        console.log(`✅ MongoDB Atlas: Profile updated for ${name} (${updatedUser.emailOrPhone})`);
 
         // If the updated user is an Owner, propagate the updated business details to all staff members
         if (updatedUser && updatedUser.role !== 'STAFF') {
@@ -285,29 +395,11 @@ async function updateProfile(req, res, next) {
             );
             console.log(`⚡ MongoDB Atlas: Real-time synced owner profile to all staff under ${ownerEmail}`);
         }
-        
+
         const token = generateToken(updatedUser);
         res.json({
             success: true,
-            user: {
-                id: updatedUser.id,
-                emailOrPhone: updatedUser.emailOrPhone,
-                name: updatedUser.name,
-                businessName: updatedUser.businessName,
-                address: updatedUser.address,
-                currencyCode: updatedUser.currencyCode,
-                upiId: updatedUser.upiId,
-                gstin: updatedUser.gstin || "",
-                bankName: updatedUser.bankName || "",
-                bankAccountNumber: updatedUser.bankAccountNumber || "",
-                bankIfsc: updatedUser.bankIfsc || "",
-                bankBranch: updatedUser.bankBranch || "",
-                showStaffAuditBadge: updatedUser.showStaffAuditBadge !== undefined ? updatedUser.showStaffAuditBadge : true,
-                role: updatedUser.role || "OWNER",
-                ownerId: updatedUser.ownerId || updatedUser.id,
-                isProfileComplete: true,
-                token: token
-            },
+            user: buildAuthUserPayload(updatedUser, token),
             token
         });
     } catch (err) {
